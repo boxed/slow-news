@@ -15,16 +15,38 @@ DELAY = timedelta(days=7)
 ITEMS = 14  # Rebuilt from scratch each run, so a failed run is made up for by the next one.
 WIKIPEDIA = 'https://en.wikipedia.org'
 VOID_TAGS = {'br', 'hr', 'img', 'wbr'}
+LIST_TAGS = {'ul', 'ol'}
 
 
 class Content(HTMLParser):
-    """Collect the inside of each day's content div, with absolute links and no styling."""
+    """Collect the inside of each day's content div, with absolute links and no styling.
+
+    Wikipedia nests news under topics ("Middle Eastern crisis" > "2026 Iran war" > the news).
+    The lists are flattened to just the news: a topic is a list item with a nested list and no source.
+    """
 
     def __init__(self):
         super().__init__()
         self.days = []
         self.depth = 0  # Nesting of divs, where 0 is outside the content div.
         self.in_style = False
+        self.items = []  # Text so far of each open list item, outermost first.
+
+    def write(self, text):
+        if self.items:
+            self.items[-1] += text
+        else:
+            self.days[-1] += text
+
+    @staticmethod
+    def has_source(text):
+        return text.count('href="') > text.count(f'href="{WIKIPEDIA}/')
+
+    def end_item(self):
+        """Write the innermost open list item to the day, if it has any text left."""
+        if self.items[-1].strip():
+            self.days[-1] += f'<li>{self.items[-1].strip()}</li>\n'
+        self.items[-1] = ''
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -38,12 +60,20 @@ class Content(HTMLParser):
         if tag == 'style':
             self.in_style = True
             return
+        if tag == 'li':
+            self.items.append('')
+            return
+        if tag in LIST_TAGS and self.items:
+            if not self.has_source(self.items[-1]):
+                self.items[-1] = ''
+            self.end_item()
+            return
         kept = ''.join(
             f' {name}="{escape(urljoin(WIKIPEDIA, attrs[name]) if name != "alt" else attrs[name])}"'
             for name in ('href', 'src', 'alt')
             if attrs.get(name)
         )
-        self.days[-1] += f'<{tag}{kept}>'
+        self.write(f'<{tag}{kept}>')
 
     def handle_endtag(self, tag):
         if not self.depth:
@@ -55,12 +85,18 @@ class Content(HTMLParser):
             self.depth -= 1
             if not self.depth:
                 return
+        if tag == 'li' and self.items:
+            self.end_item()
+            self.items.pop()
+            return
+        if tag in LIST_TAGS and self.items:
+            return
         if tag not in VOID_TAGS:
-            self.days[-1] += f'</{tag}>'
+            self.write(f'</{tag}>')
 
     def handle_data(self, data):
         if self.depth and not self.in_style:
-            self.days[-1] += escape(data, quote=False)
+            self.write(escape(data, quote=False))
 
 
 def request_json(params):
